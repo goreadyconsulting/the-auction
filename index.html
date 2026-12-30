@@ -1,23 +1,19 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#151411">
-  <meta name="description" content="The Auction — a live party game of bluff, bidding and mystery lots.">
-  <title>The Auction</title>
-  <link rel="stylesheet" href="./style.css">
-  <script defer src="./app.js"></script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#17150f">
+<meta name="description" content="Join the world's most ridiculous live auction.">
+<title>The Auction</title>
+<link rel="preload" href="./assets/lots-a.webp" as="image" type="image/webp">
+<link rel="preload" href="./assets/lots-b.webp" as="image" type="image/webp">
+<link rel="stylesheet" href="./style.css?v=2">
+<script defer src="./app.js?v=2"></script>
 </head>
 <body>
-  <header class="topbar">
-    <a class="brand" href="./" aria-label="The Auction home"><span class="seal">A</span><span>THE AUCTION</span></a>
-    <div id="header-actions"></div>
-  </header>
-  <main id="app" aria-live="off">
-    <div class="loading">Opening the auction house…</div>
-  </main>
-  <div id="toast" role="status" aria-live="polite"></div>
-  <footer>Virtual coins only. No real money.</footer>
+<header class="topbar"><a class="brand" href="./" aria-label="The Auction"><span class="seal">A</span><span>THE AUCTION</span></a><div id="top-actions"></div></header>
+<main id="app"><div class="loading">Opening the auction…</div></main>
+<div id="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

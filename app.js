@@ -1,204 +1,158 @@
 'use strict';
-const API = 'https://agcmyvzfjersvwoqwkkc.supabase.co/functions/v1/auction-game-api';
-const PUBLIC_KEY = 'sb_publishable_d8fd_YY_Aewl3wyp7pE-Qg_prvNRYvv';
-const STORAGE_KEY = 'the-auction:session:v1';
-const app = document.getElementById('app');
-const header = document.getElementById('header-actions');
-const toast = document.getElementById('toast');
-const fmt = n => Number(n || 0).toLocaleString('en-IN');
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const signed = n => (n >= 0 ? '+' : '−') + fmt(Math.abs(n));
-const codePattern = /^[A-F0-9]{6}$/i;
-let session = null, state = null, busy = false, pollTimer, toastTimer, offset = 0, connection = 'connecting', pendingToken, stopped = false;
-let linkCode = new URLSearchParams(location.search).get('join') || '';
-if (!codePattern.test(linkCode)) linkCode = '';
-try {
-  session = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
-  if (session && (!session.token || !session.room_id || !/^[a-f0-9]{64}$/.test(session.token))) session=null;
-} catch { session = null; }
-function newToken() { return Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2,'0')).join(''); }
-function notify(msg, error = false) {
-  clearTimeout(toastTimer); toast.textContent = msg; toast.className = 'show' + (error ? ' error' : '');
-  toastTimer = setTimeout(() => { toast.className = ''; }, 3400);
+const API='https://agcmyvzfjersvwoqwkkc.supabase.co/functions/v1/auction-event-api',KEY='sb_publishable_d8fd_YY_Aewl3wyp7pE-Qg_prvNRYvv';
+const PLAYER_KEY='the-auction:event-player:v2',HOST_KEY='the-auction:event-host:v2';
+const app=document.getElementById('app'),topActions=document.getElementById('top-actions'),toast=document.getElementById('toast');
+const isHost=new URLSearchParams(location.search).get('host')==='1';
+const fmt=n=>Number(n||0).toLocaleString('en-IN');
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const valid=t=>typeof t==='string'&&/^[a-f0-9]{64}$/.test(t);
+const token=()=>Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('');
+let hostToken=null,session=null,state=null,busy=false,connected=false,offset=0,pollTimer,toastTimer,pendingToken=null,lastPhase='',requestNo=0,acceptedNo=0,stopped=false;
+function getStorage(k){try{return localStorage.getItem(k)}catch{return null}}
+function writeStorage(k,v){try{localStorage.setItem(k,v)}catch{notify('Browser storage is unavailable. Keep this tab open.',true)}}
+function removeStorage(k){try{localStorage.removeItem(k)}catch{}}
+if(isHost){
+ const hash=new URLSearchParams(location.hash.slice(1)).get('key');
+ if(valid(hash)){hostToken=hash;writeStorage(HOST_KEY,hash);history.replaceState(null,'',location.pathname+location.search)}
+ else {const k=getStorage(HOST_KEY);if(valid(k))hostToken=k;}
+}else{
+ try{let p=JSON.parse(getStorage(PLAYER_KEY)||'null');if(p&&valid(p.token)&&p.event_id)session=p}catch{}
 }
-function saveSession(value) {
-  session = value;
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(value)); }
-  catch { notify('This browser cannot save your session; keep the tab open.',true); }
+function notify(msg,error=false){clearTimeout(toastTimer);toast.textContent=msg;toast.className='show'+(error?' error':'');toastTimer=setTimeout(()=>toast.className='',3400)}
+function shareUrl(){let u=new URL(location.href);u.search='';u.hash='';return u.href}
+async function copyPlayerLink(){try{await navigator.clipboard.writeText(shareUrl());notify('Player link copied')}catch{const field=document.createElement('textarea');field.value=shareUrl();field.style.position='fixed';field.style.opacity='0';document.body.append(field);field.select();const ok=document.execCommand('copy');field.remove();notify(ok?'Player link copied':'Copy the player URL manually',!ok)}}
+const button=(label,action,kind='',disabled=false,extra='')=>'<button type="button" class="btn '+kind+' '+extra+'" data-action="'+esc(action)+'"'+(disabled?' disabled':'')+'>'+esc(label)+'</button>';
+function art(i,title,extra=''){const n=Number(i);if(!Number.isInteger(n)||n<0||n>31)return '<div class="art"></div>';let cell=n%16,x=(cell%4)*100/3,y=Math.floor(cell/4)*100/3;return '<div class="art '+(n<16?'a':'b')+' '+extra+'" role="img" aria-label="'+esc(title)+'" style="--pos:'+x+'% '+y+'%"></div>'}
+async function request(action,extra={},auth=null){
+ const seq=++requestNo,controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);
+ try {
+  const res=await fetch(API,{method:'POST',headers:{'Content-Type':'application/json',apikey:KEY},body:JSON.stringify({action,token:auth??(isHost?hostToken:session?.token),...extra}),signal:controller.signal});
+  const data=await res.json().catch(()=>null);
+  if(!res.ok||!data?.status){let e=new Error(data?.error||'Unable to connect to the auction. Try again.');e.status=res.status;throw e}
+  return {data,seq};
+ }finally{clearTimeout(timer)}
 }
-function roomLink() {
-  const url = new URL(location.href); url.search = ''; url.hash = ''; url.searchParams.set('join', state.code); return url.href;
+function afterResponse(result,force=false){
+ if(result.seq<acceptedNo&&!force)return;
+ const s=result.data;
+ if(!force&&state?.event_id===s.event_id&&typeof state.revision==='number'&&s.revision<state.revision)return;
+ acceptedNo=Math.max(acceptedNo,result.seq);let redraw=force||!state||s.status!==state.status||s.event_id!==state.event_id||s.revision!==state.revision;
+ state=s;connected=true;offset=Date.parse(s.server_time)-Date.now();
+ if(redraw)render();else {renderConnection();tick()}
 }
-async function copyText(text) {
-  try { await navigator.clipboard.writeText(text); notify('Copied to clipboard'); }
-  catch { const field = document.createElement('textarea'); field.value = text; field.setAttribute('readonly',''); field.style.position='fixed'; field.style.opacity='0'; document.body.append(field); field.select(); const ok=document.execCommand('copy'); field.remove(); notify(ok?'Copied to clipboard':'Copy unavailable on this browser',!ok); }
+function renderConnection(){let d=document.getElementById('conn');if(d)d.innerHTML='<span class="dot '+(connected?'':'off')+'"></span><span>'+(connected?'Live':'Reconnecting')+'</span>'}
+function renderTop(){
+ const c=(session||hostToken)?'<span class="connection" id="conn"></span>':'';
+ topActions.innerHTML='<div class="top-actions">'+(state?.me?'<div class="balance"><span class="coin">C</span>'+fmt(state.me.cash)+'</div>':'')+c+(isHost&&hostToken?button('Sign out','host-home','ghost',false,'small'):'')+'</div>';renderConnection()
 }
-async function request(payload) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 12000);
-  try {
-    const res = await fetch(API, {method:'POST',headers:{'Content-Type':'application/json',apikey:PUBLIC_KEY},body:JSON.stringify(payload),signal:controller.signal});
-    const data = await res.json().catch(() => null);
-    if (!res.ok || !data?.room_id) {
-      const err = new Error(data?.error || data?.message || 'Could not reach the auction. Try again.'); err.status=res.status; throw err;
-    }
-    return data;
-  } finally { clearTimeout(timeout); }
+function renderJoin(){
+ app.innerHTML='<div class="shell"><section class="hero"><div class="hero-art">'+art(0,'A toothbrush')+art(1,'The Taj Mahal')+art(31,'A UFO')+'</div><h1>Going once.<br>Going twice.</h1><p>The world’s most ridiculous auction.</p><form class="card join-card" id="join-form"><div class="field"><label for="name">Enter your name</label><input id="name" name="name" maxlength="24" autocomplete="nickname" placeholder="Your name" required></div><button type="submit" class="btn full">Join auction</button></form></section></div>';
 }
-function accept(next) {
-  if (!next || (state && (next.room_id!==state.room_id || next.revision<state.revision))) return;
-  offset = Date.parse(next.server_time) - Date.now();
-  const redraw = !state || next.revision !== state.revision || next.status!==state.status || next.role!==state.role;
-  state = next; connection='online';
-  if (redraw) render(); else { renderConnection(); tick(); }
+function hostLogin(){app.innerHTML='<div class="shell"><section class="card hostpanel"><div class="eyebrow">Auctioneer access</div><h1>Host sign-in</h1><p>Use your private host link or enter the host key.</p><form id="host-login"><div class="field"><label for="host-key">Host key</label><input id="host-key" name="key" type="password" autocomplete="off" required></div><button class="btn full" type="submit">Open host dashboard</button></form></section></div>'}
+function hostIdle(){app.innerHTML='<div class="shell"><section class="card hostpanel"><div class="eyebrow">Host dashboard</div><h1>Open the auction</h1><p>Players only need the public game link and their name. Start the countdown when everyone has joined.</p><form id="open-form"><div class="field"><label for="rounds">Number of properties</label><select id="rounds" name="rounds"><option value="12">12 lots</option><option value="18">18 lots</option><option value="24" selected>24 lots</option><option value="32">32 lots</option></select></div><button class="btn full" type="submit">Open lobby</button></form><div class="hostbar">'+button('Copy player link','copy','secondary')+button('Sign out','sign-out','ghost')+'</div></section></div>'}
+function renderRules(){
+ const waiting=state.status==='waiting';
+ app.innerHTML='<div class="shell"><div class="pagehead"><div><div class="eyebrow">'+(isHost?'Host dashboard':'Welcome, '+esc(state.me?.name))+'</div><h1>Get ready to bid</h1></div><span class="caption">'+state.player_count+' players · '+state.round_count+' lots</span></div><div class="rules-layout"><section class="card rules-card"><div class="eyebrow">How to play</div><h1>Four simple rules.</h1><ol class="rule-list"><li><span>1</span><div>You start with <strong>1,000 coins</strong>.</div></li><li><span>2</span><div>Each item is auctioned for <strong>30 seconds</strong>. Highest bid wins.</div></li><li><span>3</span><div>Spend only the coins you have. Every winning bid buys one property.</div></li><li><span>4</span><div>Two leaderboards: <strong>most properties</strong> and <strong>most coins left</strong>.</div></li></ol></section><section class="card countdown"><div class="eyebrow">'+(waiting?'Waiting for players':'Auction starts in')+'</div><div id="countdown" class="count-big">'+(waiting?state.player_count:'15')+'</div><div class="count-sub">'+(waiting?'of 50 bidders joined':'SECONDS')+'</div>'+(waiting?'<p class="caption">The auctioneer will start the game when everyone is ready.</p>':'<p class="caption">Get your bidding fingers ready.</p>')+(isHost&&waiting?'<div class="hostbar" style="justify-content:center">'+button('Start 15-second countdown','start','',busy||state.player_count===0)+button('Copy player link','copy','secondary')+button('Close lobby','stop','danger',busy)+'</div>':'')+'<div class="people">'+state.players.map(p=>'<div class="person" title="'+esc(p.name)+'">'+esc(p.name)+(state.me?.id===p.id?' (you)':'')+'</div>').join('')+'</div></section></div></div>';
 }
-function renderConnection() {
-  const el=document.getElementById('connection-state');
-  if(!el)return;
-  el.innerHTML = '<span class="dot '+(connection==='online'?'':connection==='retrying'?'bad':'warn')+'"></span><span class="conn-text">'+(connection==='online'?'Connected':connection==='retrying'?'Reconnecting':'Connecting')+'</span>';
+function ranking(field,title,all=false){
+ const sorted=[...state.players].sort((a,b)=>b[field]-a[field]||a.name.localeCompare(b.name));
+ const show=all?sorted:sorted.slice(0,10);
+ return '<section class="card"><div class="side-head"><h2>'+esc(title)+'</h2><span class="caption">'+(field==='owned'?'Properties':'Coins')+'</span></div><div class="rank-list">'+(show.length?show.map(p=>'<div class="rank '+(p.id===state.me?.id?'me':'')+'"><span class="rank-no">'+(sorted.findIndex(q=>q[field]===p[field])+1)+'.</span><span class="rank-name" title="'+esc(p.name)+'">'+esc(p.name)+(p.id===state.me?.id?' (you)':'')+'</span><span class="rank-value">'+fmt(p[field])+'</span></div>').join(''):'<div class="empty">No bidders yet.</div>')+'</div></section>';
 }
-function renderHeader() {
-  header.innerHTML = session ? '<div class="header-actions"><span class="connection" id="connection-state"></span><button class="btn small ghost" data-action="exit" '+(busy?'disabled':'')+'>Exit</button></div>' : '';
-  renderConnection();
+function myProperties(){return state.me?state.results.filter(r=>r.winner_id===state.me.id):[]}
+function lotSection(animate){
+ const sold=state.status==='sold',lot=state.lot,leader=state.players.find(p=>p.id===state.high_player),leading=!!state.me&&state.high_player===state.me.id;
+ const result=state.results.find(r=>r.lot_no===state.lot_no);
+ let stamp=sold?'<div class="sold-stamp '+(!result?.winner?'unsold':'')+'">'+(result?.winner?'SOLD':'UNSOLD')+'</div>':'';
+ return '<section class="card lot-card"><div class="lot-header"><div><div class="eyebrow">'+(sold?'Hammer down':'Live auction')+'</div><div class="lot-number">Lot '+state.lot_no+' of '+state.round_count+'</div></div><div style="text-align:right"><div class="caption">'+(sold?'Next lot in':'Time left')+'</div><div id="timer" class="timer">--s</div></div></div><div class="timer-track"><div id="time-fill" class="timer-fill"></div></div><div class="lot-body"><div class="lot-art-wrap '+(animate?'enter':'')+'">'+art(lot.art,lot.title)+stamp+'</div><div><div class="eyebrow">Now selling</div><h2 class="lot-title">'+esc(lot.title)+'</h2><p class="lot-desc">'+esc(lot.description)+'</p></div></div>'+
+ (sold?'<div class="sold-text"><div class="eyebrow">'+(result?.winner?'New owner':'No winning bid')+'</div><div class="sold-winner">'+(result?.winner_id&&result.winner_id===state.me?.id?'<span class="win">You won!</span>':esc(result?.winner||'Passed over'))+'</div><p>'+(result?.winner?'Sold for <strong>'+fmt(result.paid)+' coins</strong>.':'No one bought this property.')+' '+(state.lot_no===state.round_count?'Final results coming up.':'Next property is on the way.')+'</p></div>':
+ '<div class="price"><div><div class="price-label">'+(state.high_bid?'Current highest bid':'Opening bid')+'</div><div class="price-value">'+fmt(state.high_bid||lot.opening)+'</div><span class="caption">coins</span></div><div><div class="price-label">Leading bidder</div><div class="leader '+(leading?'you':'')+'">'+esc(leading?'You':leader?.name||'No bids yet')+'</div></div></div>'+bidArea(leading))+'</section>';
 }
-function tick() {
-  if(!state || state.status!=='bidding') return;
-  const ms=Math.max(0,Date.parse(state.ends_at)-Date.now()-offset),seconds=Math.ceil(ms/1000);
-  const timer=document.getElementById('timer');const fill=document.getElementById('time-fill');
-  if(timer){timer.textContent=String(seconds).padStart(2,'0')+'s';timer.classList.toggle('urgent',seconds<=5)}
-  if(fill){fill.style.width=Math.min(100,ms/(state.seconds_per_round*1000)*100)+'%';fill.classList.toggle('urgent',seconds<=5)}
-  if(seconds===0)document.querySelectorAll('[data-bid]').forEach(b=>b.disabled=true);
+function bidArea(leading){
+ if(isHost)return '<div class="bid-area"><div class="status-line">Players place bids on their phones. This auction closes automatically.</div></div>';
+ const can=!leading&&!busy&&Date.parse(state.phase_end)>Date.now()+offset;
+ const min=state.minimum_bid,amounts=[min,min+50,min+100],message=leading?'You have the highest bid.':state.me.cash<min?'Not enough coins to bid.':'Pick your bid. Only the winner pays.';
+ return '<div class="bid-area"><div class="status-line '+(leading?'good':'')+'">'+message+'</div><div class="bid-options">'+amounts.map((n,i)=>'<button type="button" class="btn '+(i?'secondary':'')+'" data-bid="'+n+'" '+(!can||n>state.me.cash?'disabled':'')+'><small>'+(i?'RAISE BID':'BID')+'</small>'+fmt(n)+'</button>').join('')+'</div></div>';
 }
-function button(label,action,kind='primary',disabled=false,extra='') {
-  return '<button type="button" class="btn '+kind+' '+extra+'" data-action="'+esc(action)+'"'+(disabled?' disabled':'')+'>'+esc(label)+'</button>';
+function renderAuction(animate){
+ app.innerHTML='<div class="shell"><div class="pagehead"><div><div class="eyebrow">'+(isHost?'Auctioneer':'Your auction')+'</div><h1>'+esc(isHost?'The auction floor':state.me.name)+'</h1></div><span class="caption">'+state.player_count+' bidders'+(state.me?' · '+state.me.owned+' properties owned':'')+'</span></div>'+(isHost?'<div class="host-control"><span>Game advances automatically.</span>'+button('End game','stop','danger',busy,'small')+'</div>':'')+'<div class="auction-grid">'+lotSection(animate)+'<aside class="sidebar">'+ranking('owned','Most properties')+ranking('cash','Most coins left')+'</aside></div></div>';
 }
-function renderHome() {
-  app.innerHTML = '<div class="landing"><div class="hero"><div class="eyebrow">A live party game</div><h1>Going once.<br>Going twice.</h1><p>Bid on mysterious treasures, trust your instincts and turn 1,000 coins into the biggest fortune in the room.</p></div><div class="landing-grid"><section class="card"><h2>Join an auction</h2><p>Use the code from your auctioneer.</p><form id="join-form"><div class="field"><label for="room-code">Room code</label><input id="room-code" class="room-input" name="code" placeholder="A1B2C3" maxlength="6" value="'+esc(linkCode.toUpperCase())+'" autocomplete="off" spellcheck="false" required pattern="[A-Fa-f0-9]{6}"></div><div class="field"><label for="player-name">Your name</label><input id="player-name" name="name" placeholder="Enter your name" maxlength="24" autocomplete="nickname" required></div><button class="btn primary full" type="submit">Join game</button></form></section><section class="card"><h2>Host an auction</h2><p>Run the game on a shared screen. Up to 50 bidders.</p><form id="host-form"><div class="fieldrow"><div class="field"><label for="rounds">Lots to sell</label><select name="rounds" id="rounds"><option value="12">12 lots</option><option value="18" selected>18 lots</option><option value="24">24 lots</option></select></div><div class="field"><label for="seconds">Time per lot</label><select name="seconds" id="seconds"><option value="20">20 seconds</option><option value="30" selected>30 seconds</option><option value="45">45 seconds</option></select></div></div><button class="btn secondary full" type="submit">Create room</button></form><p class="caption" style="margin:16px 0 0">The host controls the auction. Players use their own phones.</p></section></div><div class="rules"><div class="rule"><strong>1,000 coins</strong>Everyone starts with the same budget.</div><div class="rule"><strong>Bid smart</strong>Read clues. The real value is revealed after each lot.</div><div class="rule"><strong>Build a fortune</strong>Cash left + item values = your final score.</div></div></div>';
+function renderFinal(){
+ const mine=myProperties();
+ const bestOwned=Math.max(0,...state.players.map(p=>p.owned)),bestCash=Math.max(0,...state.players.map(p=>p.cash));
+ const owners=state.players.filter(p=>p.owned===bestOwned).map(p=>p.name);
+ const savers=state.players.filter(p=>p.cash===bestCash).map(p=>p.name);
+ app.innerHTML='<div class="shell"><div class="final-head"><div class="eyebrow">Auction complete</div><h1>That’s a wrap.</h1>'+(state.me?'<div class="summary-row"><div class="summary-stat"><strong>'+state.me.owned+'</strong>Properties owned</div><div class="summary-stat"><strong>'+fmt(state.me.cash)+'</strong>Coins remaining</div></div>':'<p class="caption">'+state.player_count+' players · '+state.results.filter(r=>r.winner).length+' properties sold</p>')+'</div><div class="final-grid">'+ranking('owned','Most properties',true)+ranking('cash','Most coins left',true)+'</div>'+(state.me?'<section class="card final-collection"><div class="side-head"><h2>Your properties</h2>'+button('Export properties (CSV)','export','')+'</div>'+(mine.length?'<div class="property-grid">'+mine.map(r=>'<div class="property">'+art(r.art,r.title)+'<strong>'+esc(r.title)+'</strong><span class="caption">Paid '+fmt(r.paid)+' coins</span></div>').join('')+'</div>':'<p class="caption">No properties purchased this time. Your coin balance is still included in your export.</p>')+'<div class="hostbar">'+button('Join next auction','reset-player','ghost')+'</div></section>':'<section class="card final-collection"><div class="side-head"><h2>Host controls</h2>'+button('Open another auction','new-event','')+'</div><div class="hostbar">'+button('Copy player link','copy','secondary')+'</div></section>')+'</div>';
 }
-function roomHead(title) {
-  return '<div class="room-head"><div><div class="eyebrow">'+(state.role==='host'?'Auctioneer':'Bidder')+'</div><h1>'+esc(title)+'</h1></div><div class="share"><span class="room-code">'+esc(state.code)+'</span>'+button('Copy invite','copy-link','ghost',false,'small')+'</div></div>';
+function render(){
+ renderTop();
+ if(isHost&&!hostToken){hostLogin();return}
+ if(!isHost&&!session){renderJoin();return}
+ if(!state){app.innerHTML='<div class="loading">Connecting to the auction…</div>';return}
+ if(state.status==='idle'){hostIdle();return}
+ const phase=state.event_id+':'+state.status+':'+state.lot_no,animate=phase!==lastPhase;lastPhase=phase;
+ if(['waiting','rules'].includes(state.status))renderRules();
+ else if(['bidding','sold'].includes(state.status))renderAuction(animate);
+ else if(state.status==='finished')renderFinal();
+ tick();
 }
-function renderLobby() {
-  const h=state.role==='host';
-  app.innerHTML=roomHead(h?'Waiting for bidders':'You’re in, '+state.me.name)+
-    '<div class="lobby-grid"><section class="card"><div class="eyebrow">Room code</div><div class="code-display">'+esc(state.code)+'</div><p>Share the invite link or let players enter this code on their phones.</p><div class="lobby-actions">'+button('Copy invite link','copy-link','secondary')+(h?button('Start auction','start','primary',busy||state.player_count===0):'<div class="status-box">Waiting for the auctioneer to begin.</div>')+'</div><p class="caption" style="margin:15px 0 0">'+state.round_count+' lots · '+state.seconds_per_round+' seconds per lot · 1,000 coins per player</p></section><section class="card"><div class="eyebrow">Bidders in the room</div><div class="big-count">'+state.player_count+'<span class="caption"> / 50</span></div><div class="caption">Players can join until the auction starts.</div><div class="chip-grid">'+(state.players.length?state.players.map(p=>'<div class="chip"><div class="avatar">'+esc(p.name.trim().slice(0,1).toUpperCase())+'</div><span title="'+esc(p.name)+'">'+esc(p.name)+(p.id===state.me?.id?' (you)':'')+'</span></div>').join(''):'<div class="empty">Waiting for the first bidder.</div>')+'</div></section></div>';
+function tick(){
+ if(!state?.phase_end)return;
+ const ms=Math.max(0,Date.parse(state.phase_end)-Date.now()-offset),sec=Math.ceil(ms/1000);
+ const cd=document.getElementById('countdown');if(cd&&state.status==='rules')cd.textContent=sec;
+ const t=document.getElementById('timer');if(t){t.textContent=sec+'s';t.classList.toggle('urgent',sec<=5&&state.status==='bidding')}
+ const fill=document.getElementById('time-fill');if(fill){fill.style.width=Math.min(100,ms/(state.status==='bidding'?30000:5000)*100)+'%';fill.classList.toggle('urgent',sec<=5&&state.status==='bidding')}
+ if(sec===0)document.querySelectorAll('[data-bid]').forEach(b=>b.disabled=true)
 }
-function rankRows(limit=50) {
-  return state.players.slice(0,limit).map((p,i,a)=>{const rank=a.findIndex(x=>x.score===p.score)+1;return '<li class="rank-row '+(p.id===state.me?.id?'self':'')+'"><span class="rank-num">'+rank+'.</span><span class="rank-name" title="'+esc(p.name)+'">'+esc(p.name)+(p.id===state.me?.id?' (you)':'')+'</span><span class="score">'+fmt(p.score)+'</span></li>'}).join('');
+function schedule(ms){clearTimeout(pollTimer);if(!stopped&&(isHost?hostToken:session))pollTimer=setTimeout(poll,ms)}
+async function poll(){
+ if(stopped||!(isHost?hostToken:session))return;if(busy){schedule(250);return}
+ try{const r=await request(isHost?'host_state':'state',isHost?{}:{event_id:session.event_id});afterResponse(r);schedule(document.hidden?4000:state.status==='bidding'||state.status==='rules'||state.status==='sold'?850:state.status==='finished'?4000:1500)}
+ catch(e){connected=false;renderConnection();if(e.status===409){
+  if(isHost&&/host access/i.test(e.message)){hostToken=null;removeStorage(HOST_KEY);state=null;render();notify('Invalid host key',true);return}
+  if(!isHost&&/not part|not open|session/i.test(e.message)){stopped=true;app.innerHTML='<div class="shell"><section class="card hostpanel"><h1>Auction unavailable</h1><p>'+esc(e.message)+'</p>'+button('Return to join','reset-player','')+'</section></div>';return}
+ }if(!state)app.innerHTML='<div class="loading">Reconnecting…</div>';schedule(2500)}
 }
-function resultsRows(results) {
-  if(!results.length)return '<div class="empty">No lots revealed yet.</div>';
-  return results.map(r=>'<div class="result-row"><div style="min-width:0"><div class="result-title" title="'+esc(r.title)+'">'+esc(r.title)+'</div><p>'+esc(r.winner||'Unsold')+' · Value '+fmt(r.value)+(r.winner?' · Paid '+fmt(r.paid):'')+'</p></div>'+(r.winner?'<span class="'+(r.value-r.paid>=0?'gain':'loss')+'">'+signed(r.value-r.paid)+'</span>':'<span class="caption">—</span>')+'</div>').join('');
+async function join(form){
+ if(busy)return;busy=true;const b=form.querySelector('button');b.disabled=true;b.textContent='Joining…';pendingToken??=token();
+ try{const name=new FormData(form).get('name').trim();let r=await request('join',{name},pendingToken);session={token:pendingToken,event_id:r.data.event_id};writeStorage(PLAYER_KEY,JSON.stringify(session));pendingToken=null;state=null;stopped=false;busy=false;afterResponse(r,true);schedule(200)}
+ catch(e){busy=false;b.disabled=false;b.textContent='Join auction';notify(e.message,true)}
 }
-function wallet() {
-  if(!state.me)return '';
-  return '<div class="wallet"><div class="wallet-block"><span>Available coins</span><strong>'+fmt(state.me.cash)+'</strong></div><div class="wallet-block"><span>Item value</span><strong>'+fmt(state.me.assets)+'</strong></div></div>';
+async function authenticate(form){
+ const k=String(new FormData(form).get('key')).trim().toLowerCase();if(!valid(k)){notify('Invalid host key',true);return}
+ if(busy)return;busy=true;
+ try{const r=await request('host_state',{},k);hostToken=k;writeStorage(HOST_KEY,k);busy=false;stopped=false;afterResponse(r,true);schedule(300)}
+ catch(e){busy=false;notify(e.message,true)}
 }
-function sidebar() {
-  const mine=state.results.filter(r=>r.winner_id===state.me?.id);
-  return '<aside class="sidebar">'+(state.me?'<section class="card"><div class="side-head"><h2>Your collection</h2><span class="caption">'+mine.length+' won · '+fmt(state.me.assets)+' coins</span></div><div class="results">'+resultsRows(mine)+'</div></section>':'')+'<section class="card"><div class="side-head"><h2>Leaderboard</h2><span class="caption">'+state.player_count+' players</span></div><ol class="ranking">'+rankRows()+'</ol></section><section class="card"><div class="side-head"><h2>Recent lots</h2></div><div class="results">'+resultsRows(state.results)+'</div></section></aside>';
+async function perform(action,extra={}){
+ if(busy)return;busy=true;document.querySelectorAll('[data-bid],[data-action="start"],[data-action="stop"],#open-form button').forEach(b=>b.disabled=true);
+ try{let r=await request(action,extra);busy=false;afterResponse(r,true);if(action==='bid')notify('Bid placed: '+fmt(extra.amount)+' coins');schedule(200)}
+ catch(e){busy=false;notify(e.message,true);render();schedule(200)}
 }
-function renderBidding() {
-  const leader=state.players.find(p=>p.id===state.high_player);
-  const leading=state.me&&state.high_player===state.me.id;
-  const canBid=state.me&&!leading&&!busy&&Date.parse(state.ends_at)>Date.now()+offset;
-  let bidActions;
-  if(state.role==='host')bidActions='<div class="actions"><div class="status-box">The lot closes automatically when the timer expires. Bids in the final five seconds may extend it briefly.</div></div>';
-  else {
-    let message=leading?'You are the highest bidder.':state.me.cash<state.minimum_bid?'Not enough coins for the next bid.':'Bid only what you think this item is worth.';
-    const opts=[state.minimum_bid,state.minimum_bid+50,state.minimum_bid+100];
-    bidActions='<div class="actions"><div class="status-box '+(leading?'good':'')+'">'+message+'</div><div class="bid-options">'+opts.map((n,i)=>'<button type="button" class="btn '+(i===0?'primary':'secondary')+'" data-bid="'+n+'" '+(!canBid||n>state.me.cash?'disabled':'')+'><small>'+(i===0?'MINIMUM BID':'RAISE BID')+'</small>'+fmt(n)+'</button>').join('')+'</div></div>';
-  }
-  return '<section class="card lot-card"><div class="lot-top"><div><div class="eyebrow">Now selling</div><div class="lot-count">Lot '+state.lot_no+' of '+state.round_count+'</div></div><div class="timer-area"><span class="caption">Closes in</span><span id="timer" class="timer">--s</span></div></div><div class="time-track"><div id="time-fill" class="time-fill"></div></div>'+lotContent()+'<div class="bid-display"><div><div class="caption">'+(state.high_bid?'Current bid':'Starting bid')+'</div><div class="bid-num">'+fmt(state.high_bid||50)+'</div><div class="caption">coins</div></div><div><div class="caption">Highest bidder</div><div class="leading">'+(leader?'<span class="'+(leading?'positive':'')+'">'+esc(leading?'You':leader.name)+'</span>':'No bids yet')+'</div></div></div>'+bidActions+'</section>';
+function resetPlayer(){
+ clearTimeout(pollTimer);session=null;state=null;pendingToken=null;stopped=false;removeStorage(PLAYER_KEY);render()
 }
-function lotContent() {return '<div class="lot-main"><span class="lot-category">'+esc(state.lot.category)+'</span><h2>'+esc(state.lot.title)+'</h2><p>'+esc(state.lot.clue)+'</p></div>';}
-function renderReveal() {
-  const r=state.results.find(r=>r.lot_no===state.lot_no);
-  const mine=r.winner_id===state.me?.id && !!state.me;
-  const gain=r.value-r.paid;
-  return '<section class="card lot-card"><div class="lot-top"><div><div class="eyebrow">Lot '+state.lot_no+' of '+state.round_count+'</div><div class="lot-count">Value revealed</div></div><span class="lot-category">'+(r.winner?'Sold':'Unsold')+'</span></div>'+lotContent()+'<div class="reveal-main"><div class="win-banner">'+(mine?'You won the lot':r.winner?'Sold to':'No winning bid')+'</div><div class="reveal-winner">'+esc(mine?'Congratulations, '+state.me.name:r.winner||'Passed over')+'</div><div class="reveal-values"><div class="wallet-block"><span>Real value</span><strong style="color:var(--gold)">'+fmt(r.value)+'</strong></div><div class="wallet-block"><span>Paid</span><strong>'+fmt(r.paid)+'</strong></div><div class="wallet-block"><span>Profit / loss</span><strong class="'+(gain>=0?'gain':'loss')+'">'+(r.winner?signed(gain):'—')+'</strong></div></div>'+(state.role==='host'?button(state.lot_no===state.round_count?'Reveal final results':'Open next lot','next','primary',busy,'full')+'<div style="margin-top:10px">'+button('End auction early','finish','ghost',busy,'full')+'</div>':'<div class="status-box">Waiting for the auctioneer to continue.</div>')+'</div></section>';
+function exportProperties(){
+ if(!state?.me||state.status!=='finished')return;
+ const items=myProperties();
+ const clean=v=>{let s=String(v??'');if(/^[=+\-@\t\r]/.test(s))s="'"+s;return '"'+s.replace(/"/g,'""')+'"'};
+ const rows=[['Player','Lot','Property','Coins paid','Total properties','Coins remaining'],...(items.length?items.map(r=>[state.me.name,r.lot_no,r.title,r.paid,state.me.owned,state.me.cash]):[[state.me.name,'','',0,state.me.owned,state.me.cash]])];
+ const blob=new Blob(['\uFEFF',rows.map(r=>r.map(clean).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'});
+ const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='The_Auction_'+state.me.name.replace(/[^a-zA-Z0-9_-]+/g,'_').slice(0,25)+'_Properties.csv';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),5000);notify('Properties exported');
 }
-function renderGame() {
-  const isHost=state.role==='host';
-  app.innerHTML=roomHead(isHost?'Auction floor':state.me.name)+(!isHost?'<div class="wallet" style="margin-bottom:16px"><div class="wallet-block"><span>Your coins</span><strong>'+fmt(state.me.cash)+'</strong></div><div class="wallet-block"><span>Current fortune</span><strong>'+fmt(state.me.score)+'</strong></div></div>':'')+'<div class="game-grid">'+(state.status==='bidding'?renderBidding():renderReveal())+sidebar()+'</div>';
-}
-function renderFinished() {
-  const winners=state.players.filter(p=>p.score===state.players[0]?.score);
-  const title=winners.length===1?winners[0].name:winners.length?winners.map(p=>p.name).join(' & '):'No bidders';
-  const myRank=state.me?state.players.findIndex(p=>p.score===state.me.score)+1:0;
-  const rows=state.players.map(p=>'<tr class="'+(p.id===state.me?.id?'self':'')+'"><td>'+(state.players.findIndex(x=>x.score===p.score)+1)+'</td><td>'+esc(p.name)+(p.id===state.me?.id?' (you)':'')+'</td><td>'+fmt(p.cash)+'</td><td>'+fmt(p.assets)+'</td><td><strong>'+fmt(p.score)+'</strong></td></tr>').join('');
-  app.innerHTML=roomHead('Auction complete')+'<section class="final-hero"><div class="eyebrow">'+(winners.length>1?'Joint winners':'Winner')+'</div><h1>'+esc(title)+'</h1><div class="winner-score">'+fmt(winners[0]?.score)+' coins</div>'+(state.me?'<p>Your rank: #'+myRank+' of '+state.player_count+' · Fortune '+fmt(state.me.score)+'</p>':'')+'</section><div class="final-grid"><section class="card"><div class="side-head"><h2>Final standings</h2></div><div style="overflow-x:auto"><table class="final-table"><thead><tr><th>Rank</th><th>Player</th><th>Cash</th><th>Assets</th><th>Total</th></tr></thead><tbody>'+rows+'</tbody></table></div></section><section class="card"><div class="side-head"><h2>All revealed lots</h2></div><div class="results" style="max-height:500px">'+resultsRows(state.results)+'</div></section></div>';
-}
-function render() {
-  renderHeader();
-  if(!session){renderHome();return;}
-  if(!state){app.innerHTML='<div class="loading">Reconnecting to your auction…</div>';return;}
-  if(state.status==='lobby')renderLobby();
-  else if(state.status==='finished')renderFinished();
-  else renderGame();
-  tick();
-}
-function schedulePoll(ms) {clearTimeout(pollTimer);if(session&&!stopped)pollTimer=setTimeout(poll,ms);}
-async function poll() {
-  if(!session||stopped)return;
-  const current=session;
-  try {
-    const s=await request({action:'state',room_id:current.room_id,token:current.token});
-    if(session!==current)return;
-    accept(s);
-    schedulePoll(document.hidden?5000:state.status==='bidding'?1000:state.status==='finished'?10000:1700);
-  } catch(err) {
-    if(session!==current)return;
-    connection='retrying';renderConnection();
-    if(err.status===409 && /expired|not a member|session/i.test(err.message)){
-      stopped=true;app.innerHTML='<section class="card session-error"><h2>Room unavailable</h2><p>'+esc(err.message)+'</p>'+button('Return home','exit','primary')+'</section>';return;
-    }
-    if(!state)app.innerHTML='<section class="card session-error"><h2>Reconnecting…</h2><p>Check your internet connection. We’ll keep trying.</p>'+button('Return home','exit','ghost')+'</section>';
-    schedulePoll(3000);
-  }
-}
-async function enter(action, form) {
-  if(busy)return;
-  busy=true;const submit=form.querySelector('button[type="submit"]');submit.disabled=true;const old=submit.textContent;submit.textContent='Connecting…';
-  if(!pendingToken)pendingToken=newToken();
-  try {
-    const f=new FormData(form), token=pendingToken;
-    const payload=action==='create'?{action,token,rounds:Number(f.get('rounds')),seconds:Number(f.get('seconds'))}:{action,token,code:String(f.get('code')).trim().toUpperCase(),name:String(f.get('name')).trim()};
-    const s=await request(payload);
-    saveSession({token,room_id:s.room_id,code:s.code,role:s.role});pendingToken=null;stopped=false;state=null;busy=false;
-    const url=new URL(location.href);url.search='';url.hash='';history.replaceState(null,'',url);
-    accept(s);schedulePoll(1000);
-  } catch(e){notify(e.message||'Could not connect',true);busy=false;submit.disabled=false;submit.textContent=old;}
-}
-async function perform(action, extra={}) {
-  if(busy || !session)return;
-  busy=true;render();
-  const current=session;
-  try{
-    const s=await request({action,room_id:current.room_id,token:current.token,...extra});
-    if(session!==current)return;
-    busy=false;accept(s);render();
-    if(action==='bid')notify('Bid placed: '+fmt(extra.amount)+' coins');
-    if(action==='next'||action==='start')scrollTo({top:0,behavior:'smooth'});
-  }catch(e){busy=false;notify(e.message||'Action failed',true);render();schedulePoll(200);}
-}
-function exitRoom() {
-  if(busy)return;
-  if(state&&state.status!=='finished'&&!confirm('Exit this device? Your current session will be forgotten and you cannot recover the same player or host access.'))return;
-  stopped=true;clearTimeout(pollTimer);session=null;state=null;pendingToken=null;try{localStorage.removeItem(STORAGE_KEY)}catch{}
-  const url=new URL(location.href);url.search='';url.hash='';history.replaceState(null,'',url);linkCode='';render();
-}
-app.addEventListener('submit', e=>{e.preventDefault();if(e.target.id==='join-form')enter('join',e.target);if(e.target.id==='host-form')enter('create',e.target)});
+app.addEventListener('submit',e=>{e.preventDefault();if(e.target.id==='join-form')join(e.target);if(e.target.id==='host-login')authenticate(e.target);if(e.target.id==='open-form')perform('open',{rounds:Number(new FormData(e.target).get('rounds'))})});
 document.addEventListener('click',e=>{
-  const b=e.target.closest('button');if(!b||b.disabled)return;
-  if(b.dataset.bid&&state?.status==='bidding'){perform('bid',{amount:Number(b.dataset.bid),lot:state.lot_no});return}
-  const a=b.dataset.action;
-  if(a==='copy-link'&&state)copyText(roomLink());
-  if(a==='exit')exitRoom();
-  if(a==='start'||a==='next')perform(a);
-  if(a==='finish'&&confirm('End the auction and show final standings?'))perform(a);
+ const b=e.target.closest('button');if(!b||b.disabled)return;
+ if(b.dataset.bid&&state?.status==='bidding'){perform('bid',{event_id:session.event_id,lot:state.lot_no,amount:Number(b.dataset.bid)});return}
+ const a=b.dataset.action;
+ if(a==='copy')copyPlayerLink();if(a==='start')perform('start');
+ if(a==='stop'&&confirm('End this auction? All completed sales will be kept.'))perform('stop');
+ if(a==='reset-player')resetPlayer();if(a==='export')exportProperties();
+ if(a==='new-event'){clearTimeout(pollTimer);state={status:'idle',role:'host'};render();/* opening form sends authenticated open command */}
+ if(a==='host-home'){if(confirm('Sign out of the host dashboard on this device?')){hostToken=null;state=null;clearTimeout(pollTimer);removeStorage(HOST_KEY);render()}}
+ if(a==='sign-out'){hostToken=null;state=null;clearTimeout(pollTimer);removeStorage(HOST_KEY);render()}
 });
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&session&&!stopped)schedulePoll(100)});
-window.addEventListener('online',()=>{if(session&&!stopped)schedulePoll(100)});
-setInterval(tick,250);
-render();if(session)schedulePoll(0);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)schedule(100)});
+window.addEventListener('online',()=>schedule(100));
+setInterval(tick,200);
+render();schedule(0);
